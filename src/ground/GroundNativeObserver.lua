@@ -275,12 +275,14 @@ end
 ---@param present table|nil  [SF #1322] a set of the types the ground holds anywhere in reach of this
 ---       pickup: a type outside it is zero on every cell without being read (see O.typesPresent).
 ---       nil reads every type, as before.
-local function readCell(cell, typeIndices, windrowSet, present)
+---@param skip table|nil  [SF #1322] a set of types this cell is known to hold none of (the strip it sits
+---       in read zero, see O.zeroStrips): not read, zero.
+local function readCell(cell, typeIndices, windrowSet, present, skip)
     local read = type(DensityMapHeightUtil) == "table" and DensityMapHeightUtil.getFillLevelAtArea or nil
     if type(read) ~= "function" then return nil, nil end
     local levels, whole = {}, 0
     for _, ft in ipairs(typeIndices) do
-        if present ~= nil and not present[ft] then
+        if (present ~= nil and not present[ft]) or (skip ~= nil and skip[ft]) then
             levels[ft] = 0
         else
             O.stats.occupancyReads = O.stats.occupancyReads + 1
@@ -367,6 +369,71 @@ function O.typesPresent(geometry, typeIndices, knownPresent, sx, sz, ex, ez, rea
     return present
 end
 
+--- [SF #1322] Which cells hold none of `fillTypeIndex`, found by reading whole ROWS and COLUMNS of the
+--- cells' grid instead of the cells one by one. A windrow is a thin strip through an envelope several
+--- cells wide each way: one read over the cells of a row (their exact union, a rectangle) that comes
+--- back zero says every cell in that row is empty, and the same for a column, so a cell is read only
+--- when its row AND its column hold some. Rows plus columns cost about twice the grid's side in reads
+--- against its area. Used only for an envelope of at least O.STRIP_MIN_CELLS cells, where that is
+--- cheaper: when the rows and columns, times O.STRIP_RATIO, come to no more than the cells. A read that fails, or returns anything but zero, proves nothing (the cell is read).
+---@return table|nil zero  { [cell] = true } for the cells proven empty of this type; nil when none
+function O.zeroStrips(geometry, cells, fillTypeIndex)
+    local read = type(DensityMapHeightUtil) == "table" and DensityMapHeightUtil.getFillLevelAtArea or nil
+    if type(read) ~= "function" or type(geometry) ~= "table" then return nil end
+    local grain, ox, oz = geometry.grainMetres, geometry.originX, geometry.originZ
+    if not (finite(grain) and finite(ox) and finite(oz)) then return nil end
+    local rows, cols = {}, {}
+    for _, cell in ipairs(cells) do
+        local r = rows[cell.gz]
+        if r == nil then r = { lo = cell.gx, hi = cell.gx }; rows[cell.gz] = r end
+        if cell.gx < r.lo then r.lo = cell.gx end
+        if cell.gx > r.hi then r.hi = cell.gx end
+        local c = cols[cell.gx]
+        if c == nil then c = { lo = cell.gz, hi = cell.gz }; cols[cell.gx] = c end
+        if cell.gz < c.lo then c.lo = cell.gz end
+        if cell.gz > c.hi then c.hi = cell.gz end
+    end
+    local nrows, ncols = 0, 0
+    for _ in pairs(rows) do nrows = nrows + 1 end
+    for _ in pairs(cols) do ncols = ncols + 1 end
+    if (nrows + ncols) * O.STRIP_RATIO > #cells then return nil end
+    local function stripEmpty(gxa, gxb, gza, gzb)
+        O.stats.probeReads = (O.stats.probeReads or 0) + 1
+        local x0, z0 = ox + gxa * grain, oz + gza * grain
+        local ok, litres = pcall(read, fillTypeIndex, x0, z0, ox + (gxb + 1) * grain, z0, x0, oz + (gzb + 1) * grain)
+        return ok and finite(litres) and litres == 0
+    end
+    local rowEmpty, colEmpty = {}, {}
+    for gz, r in pairs(rows) do rowEmpty[gz] = stripEmpty(r.lo, r.hi, gz, gz) end
+    for gx, c in pairs(cols) do colEmpty[gx] = stripEmpty(gx, gx, c.lo, c.hi) end
+    local zero, any = {}, false
+    for _, cell in ipairs(cells) do
+        if rowEmpty[cell.gz] or colEmpty[cell.gx] then zero[cell] = true; any = true end
+    end
+    return any and zero or nil
+end
+O.STRIP_RATIO = 3
+
+--- The per-cell skip sets for the types to read: { [cell] = { [fillTypeIndex] = true } } for the cells
+--- the strips proved empty of that type. nil when no type is worth it.
+local function stripSkips(geometry, cells, typeSet, typeIndices)
+    local skips
+    for _, ft in ipairs(typeIndices) do
+        if typeSet == nil or typeSet[ft] then
+            local zero = O.zeroStrips(geometry, cells, ft)
+            if zero ~= nil then
+                skips = skips or {}
+                for cell in pairs(zero) do
+                    local sk = skips[cell]
+                    if sk == nil then sk = {}; skips[cell] = sk end
+                    sk[ft] = true
+                end
+            end
+        end
+    end
+    return skips
+end
+
 --- Everything the primitive needs recorded BEFORE the native call. Returns nil when
 --- this primitive cannot be observed; the native call then runs with no record.
 local function prepare(frame, delta, fillTypeIndex, sx, sz, ex, ez, innerRadius, radius)
@@ -427,8 +494,9 @@ local function prepare(frame, delta, fillTypeIndex, sx, sz, ex, ez, innerRadius,
         end
     end
     local present = rec.present
+    local skips = present ~= nil and stripSkips(frame.geometry, cells, present, typeIndices) or nil
     for _, cell in ipairs(cells) do
-        cell.before, cell.beforeWhole = readCell(cell, typeIndices, windrowSet, present)
+        cell.before, cell.beforeWhole = readCell(cell, typeIndices, windrowSet, present, skips and skips[cell])
         if present ~= nil and cell.before ~= nil then
             local any = false
             for _, litres in pairs(cell.before) do if litres > 0 then any = true; break end end
@@ -444,6 +512,19 @@ local function complete(frame, rec, litres, lineOffset)
     rec.litres, rec.lineOffset = litres, lineOffset
     if rec.cells ~= nil and not rec.unobservable then
         local present = rec.presentAfter
+        -- After a pickup the cells that held nothing are not read at all (below); the rest are read with
+        -- the rows and columns that came back empty skipped. After a drop any cell may hold the new type.
+        local skips = nil
+        if present ~= nil then
+            local live = rec.cells
+            if rec.pickup then
+                live = {}
+                for _, cell in ipairs(rec.cells) do
+                    if cell.before == nil or cell.beforeAny ~= false then live[#live + 1] = cell end
+                end
+            end
+            skips = stripSkips(frame.geometry, live, present, rec.typeIndices)
+        end
         for _, cell in ipairs(rec.cells) do
             if rec.pickup and present ~= nil and cell.before ~= nil and cell.beforeAny == false then
                 -- [SF #1322] A pickup took nothing from a cell that held nothing of any type read: the
@@ -452,7 +533,7 @@ local function complete(frame, rec, litres, lineOffset)
                 for _, ft in ipairs(rec.typeIndices) do levels[ft] = 0 end
                 cell.after, cell.afterWhole = levels, 0
             else
-                cell.after, cell.afterWhole = readCell(cell, rec.typeIndices, rec.windrowSet, present)
+                cell.after, cell.afterWhole = readCell(cell, rec.typeIndices, rec.windrowSet, present, skips and skips[cell])
             end
         end
     end

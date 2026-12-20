@@ -55,8 +55,8 @@ local function cellWet(gx, gz) return ENGINE.layerGet(W.wet, gx, gz) end
 local function setCell(gx, gz, ageRaw, wetRaw) ENGINE.layerSet(W.age, gx, gz, ageRaw) ENGINE.layerSet(W.wet, gx, gz, wetRaw) end
 local function condition(gx, gz) return cellAge(gx, gz) .. "/" .. cellWet(gx, gz) end
 
-local function tedderInWorld(uid)
-    local tedder, work, drop = ENGINE.newTedder({ uid = uid or "tedder", x0 = 0, z0 = 0, width = 8, depth = 2, dropZ = 6 })
+local function tedderInWorld(uid, width, depth)
+    local tedder, work, drop = ENGINE.newTedder({ uid = uid or "tedder", x0 = 0, z0 = 0, width = width or 8, depth = depth or 2, dropZ = 6 })
     g_currentMission.vehicleSystem.vehicles[#g_currentMission.vehicleSystem.vehicles + 1] = tedder
     return tedder, work, drop
 end
@@ -152,15 +152,18 @@ group("Q", function()
     local seed = 4242
     local function rnd() seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 end
     local scenes, prims, cells, badB, badA, badW, withMaterial = 0, 0, 0, 0, 0, 0, 0
-    for scene = 1, 30 do
+    local productionRatio = O.STRIP_RATIO
+    for scene = 1, 40 do
+        O.STRIP_RATIO = (scene % 4 < 2) and 1 or productionRatio
         world(100)
-        local tedder = install(tedderInWorld("t" .. scene))
+        local wide = scene % 2 == 0 and 28 or 8
+        local tedder = install(tedderInWorld("t" .. scene, wide))
         local types = { FT.GRASS_WINDROW, FT.DRYGRASS_WINDROW, FT.STRAW }
         local n = 0
         for _, ft in ipairs(types) do
             if rnd() < 0.7 then
-                local x0, z0 = math.floor(rnd() * 8) - 1, math.floor(rnd() * 3) - 1
-                local x1, z1 = x0 + 1 + math.floor(rnd() * 6), z0 + 1 + math.floor(rnd() * 3)
+                local x0, z0 = math.floor(rnd() * wide) - 1, math.floor(rnd() * 3) - 1
+                local x1, z1 = x0 + 1 + math.floor(rnd() * (wide - 2)), z0 + 1 + math.floor(rnd() * 3)
                 HEIGHT.fill(ft, x0, z0, x1, z1, 5 + math.floor(rnd() * 80))
                 n = n + 1
             end
@@ -172,6 +175,7 @@ group("Q", function()
         scenes, prims, cells = scenes + 1, prims + R.prims, cells + R.cells
         badB, badA, badW = badB + R.badBefore, badA + R.badAfter, badW + R.badWhole
     end
+    O.STRIP_RATIO = productionRatio
     T.ok("Q0 [reached] random scenes with material were observed", withMaterial >= 15 and prims > 30 and cells > 500)
     T.eq("Q1 every cell's recorded before-levels equal the full read", badB, 0)
     T.eq("Q2 every cell's recorded after-levels equal the full read", badA, 0)
@@ -192,6 +196,47 @@ group("T", function()
     T.ok("T1 [reached] cells were observed", R.cells > 20)
     T.eq("T2 the straw pixel's cell is recorded as the full read records it (before)", R.badBefore, 0)
     T.eq("T3 and after the pass", R.badAfter, 0)
+end)
+
+-- ══════════════════════════════════════════════════════════════════════════
+-- S. A THIN WINDROW THROUGH A WIDE ENVELOPE
+-- ══════════════════════════════════════════════════════════════════════════
+group("S", function()
+    local function scene()
+        world(100)
+        local tedder = install(tedderInWorld("wide", 12, 12))
+        HEIGHT.fill(FT.GRASS_WINDROW, 0, 5, 12, 6, 40)   -- one pixel row of grass across the envelope
+        return tedder
+    end
+    -- The model's envelopes are small (about 20 cells); production's ratio of 3 keeps strips for the
+    -- larger ones a real implement has (about 50 cells). Here a ratio of 1 puts the strips to work.
+    local productionRatio = O.STRIP_RATIO
+    O.STRIP_RATIO = 1
+    -- the reads of the observer alone
+    local tedder = scene()
+    local cells0, occ0, probe0 = O.stats.cellsRead, O.stats.occupancyReads, O.stats.probeReads or 0
+    counted(function() ENGINE.tick(tedder, 16) end)
+    local cells = O.stats.cellsRead - cells0
+    local observerReads = (O.stats.occupancyReads - occ0) + ((O.stats.probeReads or 0) - probe0)
+    -- the same scene with the strips switched off (a ratio no envelope meets)
+    O.STRIP_RATIO = 1e9
+    local tedder0 = scene()
+    local c1, o1, p1 = O.stats.cellsRead, O.stats.occupancyReads, O.stats.probeReads or 0
+    counted(function() ENGINE.tick(tedder0, 16) end)
+    O.STRIP_RATIO = 1
+    local noStrips = (O.stats.occupancyReads - o1) + ((O.stats.probeReads or 0) - p1)
+    T.ok("S0 the same pass without row and column strips reads more (" .. noStrips .. " against " .. observerReads .. ")", noStrips > observerReads * 1.3)
+    T.ok("S1 [reached] a wide envelope was observed (cells=" .. cells .. ")", cells >= 40)
+    T.ok("S2 the observer's reads (probes and cells) are under one and a half per cell in the envelope (was six) (reads=" .. observerReads .. ", cells=" .. cells .. ")", observerReads < cells * 1.5)
+    -- the record against the full read, in a second run of the same scene
+    local tedder2 = scene()
+    local R = watchRecords()
+    ENGINE.tick(tedder2, 16)
+    R.restore()
+    O.STRIP_RATIO = productionRatio
+    T.ok("S3 [reached] the second run observed the envelope", R.cells >= 40)
+    T.eq("S4 the record equals the full read (before)", R.badBefore, 0)
+    T.eq("S5 and after", R.badAfter, 0)
 end)
 
 -- ══════════════════════════════════════════════════════════════════════════
